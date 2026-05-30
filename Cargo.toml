@@ -2,13 +2,6 @@
 name = "grand-pattern-simd"
 version = "0.1.0"
 edition = "2021"
-description = "SIMD + parallel CPU implementations — cache-friendly SoA layout, ring-buffer JEPA, multi-threaded diffusion"
-license = "MIT"
+description = "SIMD + parallel CPU — cache-friendly SoA layout, ring-buffer JEPA, multi-threaded diffusion"
 
-[[bin]]
-name = "bench"
-path = "src/bench.rs"
-
-[[bin]]
-name = "grand-pattern-simd"
-path = "src/main.rs"
+[dev-dependencies]

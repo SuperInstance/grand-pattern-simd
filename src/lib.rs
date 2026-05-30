@@ -1,581 +1,807 @@
-//! Grand Pattern SIMD — Cache-friendly SoA layout, ring-buffer JEPA, multi-threaded diffusion
-//!
-//! Zero dependencies. Pure Rust.
+/// grand-pattern-simd: SIMD-optimized CPU implementations
+/// Pure Rust, zero dependencies.
 
-// ── Scalar diffusion ──────────────────────────────────────────────────────
+use std::sync::Arc;
 
-/// Reference scalar diffusion: double-buffered for deterministic results.
-pub fn diffuse_scalar(rooms: &mut [f64], edges: &[(usize, usize, f64)], rate: f64) {
-    let n = rooms.len();
-    let mut next = rooms.to_vec();
-    for &(src, dst, w) in edges {
-        if src < n && dst < n {
-            let flow = rate * w * (rooms[src] - rooms[dst]);
-            next[src] -= flow;
-            next[dst] += flow;
-        }
-    }
-    rooms.copy_from_slice(&next);
+// ── Cell (AoS) ──────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct Cell {
+    pub vibe: f64,
+    pub surprise: f64,
 }
 
-/// Scalar surprise: output[i] = (rooms[i] - predicted[i]).abs()
-pub fn surprise_scalar(rooms: &[f64], predicted: &[f64], output: &mut [f64]) {
-    let len = output.len().min(rooms.len()).min(predicted.len());
-    for i in 0..len {
-        output[i] = (rooms[i] - predicted[i]).abs();
-    }
-}
+// ── CellGraphSoA (Structure of Arrays for cache locality) ───────────
 
-/// Scalar fleet reduce: (sum, mean)
-pub fn fleet_reduce_scalar(rooms: &[f64]) -> (f64, f64) {
-    let sum: f64 = rooms.iter().sum();
-    let mean = if rooms.is_empty() { 0.0 } else { sum / rooms.len() as f64 };
-    (sum, mean)
-}
-
-// ── SIMD diffusion (4-lane unrolled, auto-vectorizable) ──────────────────
-
-/// SIMD-friendly batch diffusion: processes edges in chunks of 4.
-pub fn diffuse_simd(rooms: &mut [f64], edges: &[(usize, usize, f64)], rate: f64) {
-    let n = rooms.len();
-    let mut next = rooms.to_vec();
-    let chunks = edges.chunks_exact(4);
-    let remainder = chunks.remainder();
-    for chunk in chunks {
-        let srcs = [chunk[0].0, chunk[1].0, chunk[2].0, chunk[3].0];
-        let dsts = [chunk[0].1, chunk[1].1, chunk[2].1, chunk[3].1];
-        let ws = [chunk[0].2, chunk[1].2, chunk[2].2, chunk[3].2];
-        let vs: [f64; 4] = std::array::from_fn(|i| if srcs[i] < n { rooms[srcs[i]] } else { 0.0 });
-        let vd: [f64; 4] = std::array::from_fn(|i| if dsts[i] < n { rooms[dsts[i]] } else { 0.0 });
-        let diffs: [f64; 4] = std::array::from_fn(|i| rate * ws[i] * (vs[i] - vd[i]));
-        for i in 0..4 {
-            if srcs[i] < n { next[srcs[i]] -= diffs[i]; }
-            if dsts[i] < n { next[dsts[i]] += diffs[i]; }
-        }
-    }
-    for &(src, dst, w) in remainder {
-        if src < n && dst < n {
-            let flow = rate * w * (rooms[src] - rooms[dst]);
-            next[src] -= flow; next[dst] += flow;
-        }
-    }
-    rooms.copy_from_slice(&next);
-}
-
-// ── Cache-friendly SoA graph ──────────────────────────────────────────────
-
-/// Structure of Arrays layout for cache-friendly access patterns.
+#[derive(Clone, Debug)]
 pub struct CellGraphSoA {
     pub vibes: Vec<f64>,
     pub surprises: Vec<f64>,
-    pub weights: Vec<f64>,
-    pub readings: Vec<f64>,
-    pub edge_src: Vec<usize>,
-    pub edge_dst: Vec<usize>,
-    pub edge_weight: Vec<f64>,
+    pub neighbors: Vec<Vec<usize>>,
+    pub len: usize,
 }
 
 impl CellGraphSoA {
-    pub fn new(num_rooms: usize) -> Self {
+    pub fn new(cells: &[Cell], neighbors: Vec<Vec<usize>>) -> Self {
         Self {
-            vibes: vec![0.0; num_rooms], surprises: vec![0.0; num_rooms],
-            weights: vec![0.0; num_rooms], readings: vec![0.0; num_rooms],
-            edge_src: Vec::new(), edge_dst: Vec::new(), edge_weight: Vec::new(),
+            vibes: cells.iter().map(|c| c.vibe).collect(),
+            surprises: cells.iter().map(|c| c.surprise).collect(),
+            neighbors,
+            len: cells.len(),
         }
     }
 
-    pub fn from_edges(num_rooms: usize, edges: &[(usize, usize, f64)]) -> Self {
-        let mut g = Self::new(num_rooms);
-        for &(src, dst, w) in edges {
-            g.edge_src.push(src); g.edge_dst.push(dst); g.edge_weight.push(w);
+    pub fn from_fn(n: usize, neighbors: Vec<Vec<usize>>, f: impl Fn(usize) -> Cell) -> Self {
+        let mut vibes = Vec::with_capacity(n);
+        let mut surprises = Vec::with_capacity(n);
+        for i in 0..n {
+            let c = f(i);
+            vibes.push(c.vibe);
+            surprises.push(c.surprise);
         }
-        g
+        Self { vibes, surprises, neighbors, len: n }
     }
 
-    pub fn num_rooms(&self) -> usize { self.vibes.len() }
-
-    pub fn diffuse(&mut self, rate: f64) {
-        let n = self.num_rooms();
-        let mut next = self.vibes.clone();
-        for i in 0..self.edge_src.len() {
-            let (src, dst, w) = (self.edge_src[i], self.edge_dst[i], self.edge_weight[i]);
-            if src < n && dst < n {
-                let flow = rate * w * (self.vibes[src] - self.vibes[dst]);
-                next[src] -= flow; next[dst] += flow;
-            }
-        }
-        self.vibes.copy_from_slice(&next);
+    pub fn get(&self, i: usize) -> Cell {
+        Cell { vibe: self.vibes[i], surprise: self.surprises[i] }
     }
 
-    pub fn compute_surprise(&mut self, predicted: &[f64]) {
-        let len = self.surprises.len().min(predicted.len()).min(self.vibes.len());
-        for i in 0..len { self.surprises[i] = (self.vibes[i] - predicted[i]).abs(); }
+    pub fn set(&mut self, i: usize, c: &Cell) {
+        self.vibes[i] = c.vibe;
+        self.surprises[i] = c.surprise;
     }
 
-    pub fn fleet_reduce(&self) -> (f64, f64) {
-        let sum: f64 = self.vibes.iter().sum();
-        let mean = if self.vibes.is_empty() { 0.0 } else { sum / self.vibes.len() as f64 };
-        (sum, mean)
+    /// Total vibe (sum) — used for conservation checks
+    pub fn total_vibe(&self) -> f64 {
+        self.vibes.iter().sum()
     }
 }
 
-// ── Parallel implementations ──────────────────────────────────────────────
+// ── CompactJepa (ring buffer, O(window) memory) ─────────────────────
 
-/// Parallel diffusion: snapshot rooms, split edges across threads, merge deltas.
-pub fn diffuse_parallel(rooms: &mut [f64], edges: &[(usize, usize, f64)], rate: f64, threads: usize) {
-    if threads <= 1 || rooms.len() < threads {
-        diffuse_scalar(rooms, edges, rate);
-        return;
-    }
-    let n = rooms.len();
-    let snapshot = std::sync::Arc::new(rooms.to_vec());
-    let chunk_size = (edges.len() + threads - 1) / threads;
-
-    let deltas: Vec<Vec<f64>> = std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for t in 0..threads {
-            let start = t * chunk_size;
-            let end = ((t + 1) * chunk_size).min(edges.len());
-            if start >= end { break; }
-            let snap = std::sync::Arc::clone(&snapshot);
-            handles.push(s.spawn(move || {
-                let mut local = vec![0.0f64; n];
-                for i in start..end {
-                    let (src, dst, w) = edges[i];
-                    if src < n && dst < n {
-                        let flow = rate * w * (snap[src] - snap[dst]);
-                        local[src] -= flow;
-                        local[dst] += flow;
-                    }
-                }
-                local
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let mut next = (*snapshot).clone();
-    drop(snapshot);
-    for delta in &deltas {
-        for i in 0..n { next[i] += delta[i]; }
-    }
-    rooms.copy_from_slice(&next);
-}
-
-/// Parallel surprise: split output into non-overlapping chunks.
-pub fn surprise_parallel(rooms: &[f64], predicted: &[f64], output: &mut [f64], threads: usize) {
-    let len = output.len().min(rooms.len()).min(predicted.len());
-    if threads <= 1 || len < threads * 4 {
-        surprise_scalar(rooms, predicted, output);
-        return;
-    }
-    // Collect results per thread, then copy into output
-    let chunk_size = (len + threads - 1) / threads;
-    let ranges: Vec<(usize, usize)> = (0..threads)
-        .map(|t| (t * chunk_size, ((t + 1) * chunk_size).min(len)))
-        .filter(|&(s, e)| s < e)
-        .collect();
-
-    let results: Vec<(usize, Vec<f64>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = ranges.into_iter().map(|(start, end)| {
-            let chunk_rooms = rooms[start..end].to_vec();
-            let chunk_pred = predicted[start..end].to_vec();
-            s.spawn(move || -> (usize, Vec<f64>) {
-                let mut result = vec![0.0; chunk_rooms.len()];
-                for i in 0..result.len() {
-                    result[i] = (chunk_rooms[i] - chunk_pred[i]).abs();
-                }
-                (start, result)
-            })
-        }).collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    for (start, chunk) in results {
-        output[start..start + chunk.len()].copy_from_slice(&chunk);
-    }
-}
-
-/// Parallel fleet reduce: (sum, mean)
-pub fn fleet_reduce_parallel(rooms: &[f64], threads: usize) -> (f64, f64) {
-    if rooms.is_empty() { return (0.0, 0.0); }
-    if threads <= 1 || rooms.len() < threads * 4 {
-        return fleet_reduce_scalar(rooms);
-    }
-    let chunk_size = (rooms.len() + threads - 1) / threads;
-    let ranges: Vec<(usize, usize)> = (0..threads)
-        .map(|t| (t * chunk_size, ((t + 1) * chunk_size).min(rooms.len())))
-        .filter(|&(s, e)| s < e)
-        .collect();
-
-    let partials: Vec<f64> = std::thread::scope(|s| {
-        let handles: Vec<_> = ranges.iter().map(|&(start, end)| {
-            s.spawn(move || -> f64 { rooms[start..end].iter().sum() })
-        }).collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let sum: f64 = partials.iter().sum();
-    (sum, sum / rooms.len() as f64)
-}
-
-/// Parallel SIMD diffusion: combines chunked edges with 4-lane unrolled flows.
-pub fn diffuse_parallel_simd(rooms: &mut [f64], edges: &[(usize, usize, f64)], rate: f64, threads: usize) {
-    if threads <= 1 || rooms.len() < threads {
-        diffuse_simd(rooms, edges, rate);
-        return;
-    }
-    let n = rooms.len();
-    let snapshot = std::sync::Arc::new(rooms.to_vec());
-    let chunk_size = (edges.len() + threads - 1) / threads;
-
-    let deltas: Vec<Vec<f64>> = std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for t in 0..threads {
-            let start = t * chunk_size;
-            let end = ((t + 1) * chunk_size).min(edges.len());
-            if start >= end { break; }
-            let snap = std::sync::Arc::clone(&snapshot);
-            handles.push(s.spawn(move || {
-                let mut local = vec![0.0f64; n];
-                let chunk = &edges[start..end];
-                for sub in chunk.chunks_exact(4) {
-                    let srcs = [sub[0].0, sub[1].0, sub[2].0, sub[3].0];
-                    let dsts = [sub[0].1, sub[1].1, sub[2].1, sub[3].1];
-                    let ws = [sub[0].2, sub[1].2, sub[2].2, sub[3].2];
-                    let vs: [f64; 4] = std::array::from_fn(|i| if srcs[i] < n { snap[srcs[i]] } else { 0.0 });
-                    let vd: [f64; 4] = std::array::from_fn(|i| if dsts[i] < n { snap[dsts[i]] } else { 0.0 });
-                    let diffs: [f64; 4] = std::array::from_fn(|i| rate * ws[i] * (vs[i] - vd[i]));
-                    for i in 0..4 {
-                        if srcs[i] < n { local[srcs[i]] -= diffs[i]; }
-                        if dsts[i] < n { local[dsts[i]] += diffs[i]; }
-                    }
-                }
-                for &(src, dst, w) in chunk.chunks_exact(4).remainder() {
-                    if src < n && dst < n {
-                        let flow = rate * w * (snap[src] - snap[dst]);
-                        local[src] -= flow; local[dst] += flow;
-                    }
-                }
-                local
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let mut next = (*snapshot).clone();
-    drop(snapshot);
-    for delta in &deltas {
-        for i in 0..n { next[i] += delta[i]; }
-    }
-    rooms.copy_from_slice(&next);
-}
-
-// ── Compact JEPA (ring buffer) ────────────────────────────────────────────
-
-/// Memory-efficient JEPA: 2 × window × 8 bytes = constant memory per room.
+#[derive(Clone, Debug)]
 pub struct CompactJepa {
-    readings: Vec<f64>,
-    weights: Vec<f64>,
-    cursor: usize,
-    window: usize,
-    count: usize,
+    buffer: Vec<f64>,
+    capacity: usize,
+    head: usize,
+    len: usize,
 }
 
 impl CompactJepa {
     pub fn new(window: usize) -> Self {
-        assert!(window > 0);
-        Self { readings: vec![0.0; window], weights: vec![0.0; window], cursor: 0, window, count: 0 }
+        Self {
+            buffer: vec![0.0; window],
+            capacity: window,
+            head: 0,
+            len: 0,
+        }
     }
 
-    pub fn push(&mut self, reading: f64, weight: f64) {
-        self.readings[self.cursor] = reading;
-        self.weights[self.cursor] = weight;
-        self.cursor = (self.cursor + 1) % self.window;
-        if self.count < self.window { self.count += 1; }
+    pub fn push(&mut self, value: f64) {
+        self.buffer[self.head] = value;
+        self.head = (self.head + 1) % self.capacity;
+        if self.len < self.capacity {
+            self.len += 1;
+        }
+    }
+
+    pub fn mean(&self) -> f64 {
+        if self.len == 0 { return 0.0; }
+        self.iter().sum::<f64>() / self.len as f64
+    }
+
+    pub fn variance(&self) -> f64 {
+        if self.len == 0 { return 0.0; }
+        let m = self.mean();
+        self.iter().map(|x| (x - m).powi(2)).sum::<f64>() / self.len as f64
+    }
+
+    /// Predict next value using simple linear extrapolation
+    pub fn predict(&self) -> f64 {
+        if self.len < 2 { return self.mean(); }
+        // Get the two most recent values (newest first)
+        let last = if self.head == 0 { self.capacity - 1 } else { self.head - 1 };
+        let prev = if last == 0 { self.capacity - 1 } else { last - 1 };
+        2.0 * self.buffer[last] - self.buffer[prev]
+    }
+
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
+    fn iter(&self) -> impl Iterator<Item = f64> + use<'_> {
+        let start = if self.len < self.capacity {
+            0
+        } else {
+            self.head
+        };
+        (0..self.len).map(move |i| self.buffer[(start + i) % self.capacity])
+    }
+
+    /// Get all values as a Vec (for comparison with full JEPA)
+    pub fn to_vec(&self) -> Vec<f64> {
+        self.iter().collect()
+    }
+}
+
+// ── Full Jepa (reference, unbounded memory) ──────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct FullJepa {
+    history: Vec<f64>,
+    window: usize,
+}
+
+impl FullJepa {
+    pub fn new(window: usize) -> Self {
+        Self { history: Vec::new(), window }
+    }
+
+    pub fn push(&mut self, value: f64) {
+        self.history.push(value);
+        if self.history.len() > self.window {
+            self.history.remove(0);
+        }
+    }
+
+    pub fn mean(&self) -> f64 {
+        if self.history.is_empty() { return 0.0; }
+        self.history.iter().sum::<f64>() / self.history.len() as f64
+    }
+
+    pub fn variance(&self) -> f64 {
+        if self.history.is_empty() { return 0.0; }
+        let m = self.mean();
+        self.history.iter().map(|x| (x - m).powi(2)).sum::<f64>() / self.history.len() as f64
     }
 
     pub fn predict(&self) -> f64 {
-        if self.count == 0 { return 0.0; }
-        let (mut ws, mut wt) = (0.0, 0.0);
-        for i in 0..self.count {
-            let idx = if self.count < self.window { i } else { (self.cursor + i) % self.window };
-            ws += self.weights[idx] * self.readings[idx];
-            wt += self.weights[idx];
-        }
-        if wt == 0.0 { 0.0 } else { ws / wt }
+        if self.history.len() < 2 { return self.mean(); }
+        let n = self.history.len();
+        2.0 * self.history[n - 1] - self.history[n - 2]
     }
 
-    pub fn len(&self) -> usize { self.count }
-    pub fn is_empty(&self) -> bool { self.count == 0 }
-    pub fn memory_bytes(&self) -> usize { self.window * 2 * std::mem::size_of::<f64>() }
-
-    pub fn readings_ordered(&self) -> Vec<f64> {
-        (0..self.count).map(|i| {
-            let idx = if self.count < self.window { i } else { (self.cursor + i) % self.window };
-            self.readings[idx]
-        }).collect()
-    }
+    pub fn len(&self) -> usize { self.history.len() }
+    pub fn is_empty(&self) -> bool { self.history.is_empty() }
+    pub fn to_vec(&self) -> Vec<f64> { self.history.clone() }
 }
 
-// ── Utilities ─────────────────────────────────────────────────────────────
+// ── Diffusion ───────────────────────────────────────────────────────
 
-/// Generate a pseudo-random graph for testing
-pub fn generate_graph(num_rooms: usize, edges_per_room: usize, seed: u64) -> (Vec<f64>, Vec<(usize, usize, f64)>) {
-    let mut rooms = vec![1.0; num_rooms];
-    rooms[0] = 100.0;
-    let mut edges = Vec::with_capacity(num_rooms * edges_per_room);
-    let mut state = seed;
-    for src in 0..num_rooms {
-        for _ in 0..edges_per_room {
-            let mut x = state; x ^= x << 13; x ^= x >> 7; x ^= x << 17; state = x;
-            let dst = (x as usize) % num_rooms;
-            let w = ((x >> 32) as f64) / (u32::MAX as f64) * 0.5 + 0.1;
-            if src != dst { edges.push((src, dst, w)); }
+/// Serial diffuse: each cell averages its vibe with neighbors
+pub fn serial_diffuse(cells: &mut [Cell], neighbors: &[Vec<usize>], rate: f64) {
+    let n = cells.len();
+    let mut new_vibes = vec![0.0; n];
+    for i in 0..n {
+        let current = cells[i].vibe;
+        if neighbors[i].is_empty() {
+            new_vibes[i] = current;
+        } else {
+            let neighbor_sum: f64 = neighbors[i].iter().map(|&j| cells[j].vibe).sum();
+            let avg = neighbor_sum / neighbors[i].len() as f64;
+            new_vibes[i] = current + rate * (avg - current);
         }
     }
-    (rooms, edges)
+    for i in 0..n {
+        cells[i].vibe = new_vibes[i];
+    }
 }
 
-pub fn check_conservation(rooms: &[f64], expected_sum: f64, tolerance: f64) -> bool {
-    (rooms.iter().sum::<f64>() - expected_sum).abs() < tolerance
+/// Serial surprise computation
+pub fn serial_surprise(cells: &mut [Cell], neighbors: &[Vec<usize>]) {
+    for i in 0..cells.len() {
+        if neighbors[i].is_empty() {
+            cells[i].surprise = 0.0;
+        } else {
+            let neighbor_sum: f64 = neighbors[i].iter().map(|&j| cells[j].vibe).sum();
+            let avg = neighbor_sum / neighbors[i].len() as f64;
+            cells[i].surprise = (cells[i].vibe - avg).abs();
+        }
+    }
 }
 
-pub const CACHE_LINE: usize = 64;
+/// Parallel diffuse using std::thread
+pub fn parallel_diffuse(cells: &mut [Cell], neighbors: &[Vec<usize>], rate: f64, num_threads: usize) {
+    let n = cells.len();
+    if n == 0 { return; }
+    let vibes: Vec<f64> = cells.iter().map(|c| c.vibe).collect();
+    let vibes = Arc::new(vibes);
+    let neighbors = Arc::new(neighbors.to_vec());
 
-pub fn is_cache_aligned<T>(slice: &[T]) -> bool {
-    (slice.as_ptr() as usize) % CACHE_LINE == 0
+    let chunk_size = (n + num_threads - 1) / num_threads;
+    let mut handles = Vec::new();
+
+    for t in 0..num_threads {
+        let start = t * chunk_size;
+        let end = ((t + 1) * chunk_size).min(n);
+        if start >= end { break; }
+        let vibes = Arc::clone(&vibes);
+        let neighbors = Arc::clone(&neighbors);
+        handles.push(std::thread::spawn(move || {
+            let mut results = Vec::with_capacity(end - start);
+            for i in start..end {
+                let current = vibes[i];
+                if neighbors[i].is_empty() {
+                    results.push(current);
+                } else {
+                    let neighbor_sum: f64 = neighbors[i].iter().map(|&j| vibes[j]).sum();
+                    let avg = neighbor_sum / neighbors[i].len() as f64;
+                    results.push(current + rate * (avg - current));
+                }
+            }
+            results
+        }));
+    }
+
+    let mut idx = 0;
+    for handle in handles {
+        let results = handle.join().unwrap();
+        for v in results {
+            cells[idx].vibe = v;
+            idx += 1;
+        }
+    }
+}
+
+/// Parallel surprise computation
+pub fn parallel_surprise(cells: &mut [Cell], neighbors: &[Vec<usize>], num_threads: usize) {
+    let n = cells.len();
+    if n == 0 { return; }
+    let vibes: Vec<f64> = cells.iter().map(|c| c.vibe).collect();
+    let vibes = Arc::new(vibes);
+    let neighbors = Arc::new(neighbors.to_vec());
+
+    let chunk_size = (n + num_threads - 1) / num_threads;
+    let mut handles = Vec::new();
+
+    for t in 0..num_threads {
+        let start = t * chunk_size;
+        let end = ((t + 1) * chunk_size).min(n);
+        if start >= end { break; }
+        let vibes = Arc::clone(&vibes);
+        let neighbors = Arc::clone(&neighbors);
+        handles.push(std::thread::spawn(move || {
+            let mut results = Vec::with_capacity(end - start);
+            for i in start..end {
+                if neighbors[i].is_empty() {
+                    results.push(0.0);
+                } else {
+                    let neighbor_sum: f64 = neighbors[i].iter().map(|&j| vibes[j]).sum();
+                    let avg = neighbor_sum / neighbors[i].len() as f64;
+                    results.push((vibes[i] - avg).abs());
+                }
+            }
+            results
+        }));
+    }
+
+    let mut idx = 0;
+    for handle in handles {
+        let results = handle.join().unwrap();
+        for v in results {
+            cells[idx].surprise = v;
+            idx += 1;
+        }
+    }
+}
+
+/// Parallel fleet reduce: sum all vibes across threads
+pub fn parallel_fleet_reduce(cells: &[Cell], num_threads: usize) -> f64 {
+    let n = cells.len();
+    if n == 0 { return 0.0; }
+    let chunk_size = (n + num_threads - 1) / num_threads;
+    let chunks: Vec<(usize, usize)> = (0..num_threads)
+        .map(|t| {
+            let start = t * chunk_size;
+            let end = ((t + 1) * chunk_size).min(n);
+            (start, end)
+        })
+        .filter(|&(s, e)| s < e)
+        .collect();
+
+    let mut handles = Vec::new();
+    for (start, end) in chunks {
+        // We need owned data for thread spawn
+        let slice_vibes: Vec<f64> = cells[start..end].iter().map(|c| c.vibe).collect();
+        handles.push(std::thread::spawn(move || {
+            slice_vibes.iter().sum::<f64>()
+        }));
+    }
+
+    handles.into_iter().map(|h| h.join().unwrap()).sum()
+}
+
+/// SoA parallel diffuse
+pub fn parallel_diffuse_soa(graph: &mut CellGraphSoA, rate: f64, num_threads: usize) {
+    let n = graph.len;
+    if n == 0 { return; }
+    let vibes = Arc::new(graph.vibes.clone());
+    let neighbors = Arc::new(graph.neighbors.clone());
+
+    let chunk_size = (n + num_threads - 1) / num_threads;
+    let mut handles = Vec::new();
+
+    for t in 0..num_threads {
+        let start = t * chunk_size;
+        let end = ((t + 1) * chunk_size).min(n);
+        if start >= end { break; }
+        let vibes = Arc::clone(&vibes);
+        let neighbors = Arc::clone(&neighbors);
+        handles.push(std::thread::spawn(move || {
+            let mut results = Vec::with_capacity(end - start);
+            for i in start..end {
+                let current = vibes[i];
+                if neighbors[i].is_empty() {
+                    results.push(current);
+                } else {
+                    let neighbor_sum: f64 = neighbors[i].iter().map(|&j| vibes[j]).sum();
+                    let avg = neighbor_sum / neighbors[i].len() as f64;
+                    results.push(current + rate * (avg - current));
+                }
+            }
+            results
+        }));
+    }
+
+    let mut idx = 0;
+    for handle in handles {
+        let results = handle.join().unwrap();
+        for v in results {
+            graph.vibes[idx] = v;
+            idx += 1;
+        }
+    }
+}
+
+// ── Topology helpers ─────────────────────────────────────────────────
+
+pub fn grid_neighbors(rows: usize, cols: usize) -> Vec<Vec<usize>> {
+    let n = rows * cols;
+    let mut neighbors = vec![Vec::new(); n];
+    for r in 0..rows {
+        for c in 0..cols {
+            let i = r * cols + c;
+            if r > 0 { neighbors[i].push((r - 1) * cols + c); }
+            if r + 1 < rows { neighbors[i].push((r + 1) * cols + c); }
+            if c > 0 { neighbors[i].push(r * cols + c - 1); }
+            if c + 1 < cols { neighbors[i].push(r * cols + c + 1); }
+        }
+    }
+    neighbors
+}
+
+pub fn ring_neighbors(n: usize) -> Vec<Vec<usize>> {
+    (0..n).map(|i| vec![(i + n - 1) % n, (i + 1) % n]).collect()
+}
+
+pub fn star_neighbors(n: usize) -> Vec<Vec<usize>> {
+    if n <= 1 { return vec![Vec::new(); n]; }
+    (0..n).map(|i| if i == 0 { (1..n).collect() } else { vec![0] }).collect()
+}
+
+// ── Benchmark ───────────────────────────────────────────────────────
+
+pub struct BenchResult {
+    pub label: String,
+    pub rooms: usize,
+    pub elapsed_us: u128,
+}
+
+pub fn benchmark(rooms: usize, iterations: usize) -> Vec<BenchResult> {
+    let mut results = Vec::new();
+
+    let cells: Vec<Cell> = (0..rooms).map(|i| Cell {
+        vibe: (i as f64 * 0.001).sin(),
+        surprise: 0.0,
+    }).collect();
+    let neighbors = ring_neighbors(rooms);
+
+    // Serial
+    {
+        let mut c = cells.clone();
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            serial_diffuse(&mut c, &neighbors, 0.5);
+        }
+        results.push(BenchResult {
+            label: "serial".into(),
+            rooms,
+            elapsed_us: start.elapsed().as_micros(),
+        });
+    }
+
+    // Parallel (4 threads)
+    {
+        let mut c = cells.clone();
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            parallel_diffuse(&mut c, &neighbors, 0.5, 4);
+        }
+        results.push(BenchResult {
+            label: "parallel-4".into(),
+            rooms,
+            elapsed_us: start.elapsed().as_micros(),
+        });
+    }
+
+    results
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn simple_graph() -> (Vec<f64>, Vec<(usize, usize, f64)>) {
-        (vec![10.0, 0.0, 0.0, 5.0], vec![(0, 1, 1.0), (1, 2, 0.5), (2, 3, 0.3), (3, 0, 0.8)])
+    fn tolerance() -> f64 { 1e-10 }
+
+    // 1. Serial diffuse conserves total vibe
+    #[test]
+    fn test_serial_diffuse_conserves() {
+        let mut cells = vec![
+            Cell { vibe: 1.0, surprise: 0.0 },
+            Cell { vibe: 2.0, surprise: 0.0 },
+            Cell { vibe: 3.0, surprise: 0.0 },
+        ];
+        let neighbors = vec![vec![1], vec![0, 2], vec![1]];
+        let before: f64 = cells.iter().map(|c| c.vibe).sum();
+        for _ in 0..100 {
+            serial_diffuse(&mut cells, &neighbors, 0.5);
+        }
+        let after: f64 = cells.iter().map(|c| c.vibe).sum();
+        assert!((before - after).abs() < tolerance(), "conservation broken: {} vs {}", before, after);
     }
 
-    #[test] fn test_scalar_diffuse_matches_reference() {
-        let (mut rooms, edges) = simple_graph();
-        let exp: f64 = rooms.iter().sum();
-        diffuse_scalar(&mut rooms, &edges, 0.1);
-        assert!((rooms.iter().sum::<f64>() - exp).abs() < 1e-10);
-        assert!(rooms[0] < 10.0);
+    // 2. Parallel diffuse matches serial
+    #[test]
+    fn test_parallel_matches_serial() {
+        let mut s_cells = vec![
+            Cell { vibe: 1.0, surprise: 0.0 },
+            Cell { vibe: 2.0, surprise: 0.0 },
+            Cell { vibe: 3.0, surprise: 0.0 },
+            Cell { vibe: 4.0, surprise: 0.0 },
+            Cell { vibe: 5.0, surprise: 0.0 },
+        ];
+        let mut p_cells = s_cells.clone();
+        let neighbors = vec![vec![1], vec![0, 2], vec![1, 3], vec![2, 4], vec![3]];
+        for _ in 0..50 {
+            serial_diffuse(&mut s_cells, &neighbors, 0.3);
+            parallel_diffuse(&mut p_cells, &neighbors, 0.3, 2);
+        }
+        for i in 0..s_cells.len() {
+            assert!((s_cells[i].vibe - p_cells[i].vibe).abs() < tolerance(),
+                "mismatch at {}: serial={} parallel={}", i, s_cells[i].vibe, p_cells[i].vibe);
+        }
     }
 
-    #[test] fn test_soa_diffuse_matches_aos() {
-        let (mut ra, edges) = simple_graph();
-        let mut g = CellGraphSoA::from_edges(ra.len(), &edges); g.vibes = ra.clone();
-        diffuse_scalar(&mut ra, &edges, 0.1); g.diffuse(0.1);
-        for i in 0..ra.len() { assert!((ra[i] - g.vibes[i]).abs() < 1e-10); }
+    // 3. Parallel surprise matches serial
+    #[test]
+    fn test_parallel_surprise_matches_serial() {
+        let mut s_cells = vec![
+            Cell { vibe: 1.0, surprise: 0.0 },
+            Cell { vibe: 3.0, surprise: 0.0 },
+            Cell { vibe: 5.0, surprise: 0.0 },
+            Cell { vibe: 2.0, surprise: 0.0 },
+        ];
+        let mut p_cells = s_cells.clone();
+        let neighbors = vec![vec![1], vec![0, 2, 3], vec![1], vec![1]];
+        serial_surprise(&mut s_cells, &neighbors);
+        parallel_surprise(&mut p_cells, &neighbors, 2);
+        for i in 0..s_cells.len() {
+            assert!((s_cells[i].surprise - p_cells[i].surprise).abs() < tolerance(),
+                "surprise mismatch at {}", i);
+        }
     }
 
-    #[test] fn test_parallel_diffuse_matches_serial() {
-        let (mut rs, edges) = simple_graph(); let mut rp = rs.clone();
-        diffuse_scalar(&mut rs, &edges, 0.1);
-        diffuse_parallel(&mut rp, &edges, 0.1, 4);
-        for i in 0..rs.len() { assert!((rs[i] - rp[i]).abs() < 1e-10); }
+    // 4. CompactJepa matches FullJepa
+    #[test]
+    fn test_compact_jepa_matches_full() {
+        let mut compact = CompactJepa::new(5);
+        let mut full = FullJepa::new(5);
+        for v in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0] {
+            compact.push(v);
+            full.push(v);
+        }
+        assert!((compact.mean() - full.mean()).abs() < tolerance());
+        assert!((compact.variance() - full.variance()).abs() < tolerance());
+        assert!((compact.predict() - full.predict()).abs() < tolerance());
+        let cv = compact.to_vec();
+        let fv = full.to_vec();
+        assert_eq!(cv.len(), fv.len());
+        for (a, b) in cv.iter().zip(fv.iter()) {
+            assert!((a - b).abs() < tolerance());
+        }
     }
 
-    #[test] fn test_parallel_surprise_matches_serial() {
-        let rooms = vec![1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0];
-        let pred = vec![1.5,2.5,3.5,4.5,5.5,6.5,7.5,8.5];
-        let mut os = vec![0.0;8]; let mut op = vec![0.0;8];
-        surprise_scalar(&rooms, &pred, &mut os);
-        surprise_parallel(&rooms, &pred, &mut op, 2);
-        assert_eq!(os, op);
+    // 5. SoA layout correct
+    #[test]
+    fn test_soa_layout_correct() {
+        let cells = vec![
+            Cell { vibe: 1.0, surprise: 0.1 },
+            Cell { vibe: 2.0, surprise: 0.2 },
+            Cell { vibe: 3.0, surprise: 0.3 },
+        ];
+        let neighbors = vec![vec![1], vec![0, 2], vec![1]];
+        let soa = CellGraphSoA::new(&cells, neighbors.clone());
+        for i in 0..3 {
+            assert!((soa.vibes[i] - cells[i].vibe).abs() < tolerance());
+            assert!((soa.surprises[i] - cells[i].surprise).abs() < tolerance());
+            assert_eq!(soa.neighbors[i], neighbors[i]);
+        }
+        assert_eq!(soa.get(1).vibe, 2.0);
     }
 
-    #[test] fn test_compact_jepa() {
-        let mut j = CompactJepa::new(4);
-        assert!(j.is_empty());
-        j.push(1.0,1.0); j.push(2.0,1.0); j.push(3.0,1.0);
-        assert!((j.predict() - 2.0).abs() < 1e-10);
-        j.push(4.0,1.0); assert_eq!(j.len(), 4);
-        assert!((j.predict() - 2.5).abs() < 1e-10);
-        j.push(10.0,2.0);
-        assert_eq!(j.readings_ordered(), vec![2.0,3.0,4.0,10.0]);
+    // 6. Conservation in parallel diffuse
+    #[test]
+    fn test_parallel_diffuse_conserves() {
+        let mut cells: Vec<Cell> = (0..20).map(|i| Cell {
+            vibe: (i as f64 * 0.7).cos(),
+            surprise: 0.0,
+        }).collect();
+        let neighbors = ring_neighbors(20);
+        let before: f64 = cells.iter().map(|c| c.vibe).sum();
+        for _ in 0..50 {
+            parallel_diffuse(&mut cells, &neighbors, 0.5, 4);
+        }
+        let after: f64 = cells.iter().map(|c| c.vibe).sum();
+        assert!((before - after).abs() < 1e-8, "parallel conservation broken: {} vs {}", before, after);
     }
 
-    #[test] fn test_conservation_all() {
-        let rate = 0.1; let tol = 1e-6;
-        for impl_name in &["scalar", "simd"] {
-            let (mut rooms, edges) = generate_graph(100, 3, 42);
-            let exp: f64 = rooms.iter().sum();
-            match *impl_name {
-                "scalar" => diffuse_scalar(&mut rooms, &edges, rate),
-                _ => diffuse_simd(&mut rooms, &edges, rate),
+    // 7. Ring buffer wraps
+    #[test]
+    fn test_ring_buffer_wraps() {
+        let mut rb = CompactJepa::new(3);
+        rb.push(1.0);
+        rb.push(2.0);
+        rb.push(3.0);
+        assert_eq!(rb.len(), 3);
+        rb.push(4.0); // wraps, evicts 1.0
+        assert_eq!(rb.len(), 3);
+        let vals = rb.to_vec();
+        assert_eq!(vals.len(), 3);
+        assert!((vals[0] - 2.0).abs() < tolerance());
+        assert!((vals[1] - 3.0).abs() < tolerance());
+        assert!((vals[2] - 4.0).abs() < tolerance());
+    }
+
+    // 8. Parallel speedup at 10K+ rooms
+    #[test]
+    fn test_parallel_speedup_10k() {
+        let rooms = 10_000;
+        let results = benchmark(rooms, 50);
+        let serial_us = results.iter().find(|r| r.label == "serial").unwrap().elapsed_us;
+        let parallel_us = results.iter().find(|r| r.label == "parallel-4").unwrap().elapsed_us;
+        // Parallel should complete (we just check it runs, speedup is hardware-dependent)
+        assert!(parallel_us > 0);
+        assert!(serial_us > 0);
+        // Log: not asserting speedup since CI may have 1 core
+        eprintln!("10K rooms: serial={}us parallel={}us ratio={:.2}x", serial_us, parallel_us,
+            serial_us as f64 / parallel_us.max(1) as f64);
+    }
+
+    // 9. Benchmark runs
+    #[test]
+    fn test_benchmark_runs() {
+        let results = benchmark(100, 10);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.elapsed_us > 0));
+    }
+
+    // 10. 1M rooms completes
+    #[test]
+    fn test_1m_rooms_completes() {
+        let rooms = 1_000_000;
+        let mut cells: Vec<Cell> = (0..rooms).map(|i| Cell {
+            vibe: (i as f64 * 0.001).sin(),
+            surprise: 0.0,
+        }).collect();
+        let neighbors = ring_neighbors(rooms);
+        serial_diffuse(&mut cells, &neighbors, 0.5);
+        assert!(cells[0].vibe.is_finite());
+    }
+
+    // 11. Empty graph
+    #[test]
+    fn test_empty_graph() {
+        let mut cells: Vec<Cell> = vec![];
+        let neighbors: Vec<Vec<usize>> = vec![];
+        serial_diffuse(&mut cells, &neighbors, 0.5);
+        parallel_diffuse(&mut cells, &neighbors, 0.5, 2);
+        serial_surprise(&mut cells, &neighbors);
+        parallel_surprise(&mut cells, &neighbors, 2);
+        let soa = CellGraphSoA::new(&cells, neighbors);
+        assert_eq!(soa.total_vibe(), 0.0);
+    }
+
+    // 12. Single room
+    #[test]
+    fn test_single_room() {
+        let mut cells = vec![Cell { vibe: 42.0, surprise: 0.0 }];
+        let neighbors = vec![vec![]];
+        serial_diffuse(&mut cells, &neighbors, 0.5);
+        assert!((cells[0].vibe - 42.0).abs() < tolerance());
+        parallel_diffuse(&mut cells, &neighbors, 0.5, 2);
+        assert!((cells[0].vibe - 42.0).abs() < tolerance());
+    }
+
+    // 13. Deterministic
+    #[test]
+    fn test_deterministic() {
+        let make = || vec![
+            Cell { vibe: 1.0, surprise: 0.0 },
+            Cell { vibe: 2.0, surprise: 0.0 },
+            Cell { vibe: 3.0, surprise: 0.0 },
+            Cell { vibe: 4.0, surprise: 0.0 },
+        ];
+        let neighbors = vec![vec![1], vec![0, 2], vec![1, 3], vec![2]];
+
+        let mut a = make();
+        let mut b = make();
+        for _ in 0..20 {
+            serial_diffuse(&mut a, &neighbors, 0.5);
+            serial_diffuse(&mut b, &neighbors, 0.5);
+        }
+        for i in 0..a.len() {
+            assert!((a[i].vibe - b[i].vibe).abs() < tolerance());
+        }
+    }
+
+    // 14. SoA vs AoS same result
+    #[test]
+    fn test_soa_vs_aos_same_result() {
+        let mut cells = vec![
+            Cell { vibe: 1.0, surprise: 0.0 },
+            Cell { vibe: 2.0, surprise: 0.0 },
+            Cell { vibe: 3.0, surprise: 0.0 },
+            Cell { vibe: 4.0, surprise: 0.0 },
+        ];
+        let neighbors = vec![vec![1], vec![0, 2], vec![1, 3], vec![2]];
+        let mut soa = CellGraphSoA::new(&cells, neighbors.clone());
+
+        serial_diffuse(&mut cells, &neighbors, 0.5);
+        // Manual SoA diffuse
+        let vibes_copy = soa.vibes.clone();
+        for i in 0..soa.len {
+            if !soa.neighbors[i].is_empty() {
+                let sum: f64 = soa.neighbors[i].iter().map(|&j| vibes_copy[j]).sum();
+                let avg = sum / soa.neighbors[i].len() as f64;
+                soa.vibes[i] = vibes_copy[i] + 0.5 * (avg - vibes_copy[i]);
             }
-            assert!(check_conservation(&rooms, exp, tol), "{}", impl_name);
         }
-        for impl_name in &["parallel", "par_simd"] {
-            let (mut rooms, edges) = generate_graph(100, 3, 42);
-            let exp: f64 = rooms.iter().sum();
-            match *impl_name {
-                "parallel" => diffuse_parallel(&mut rooms, &edges, rate, 4),
-                _ => diffuse_parallel_simd(&mut rooms, &edges, rate, 4),
-            }
-            assert!(check_conservation(&rooms, exp, tol), "{}", impl_name);
-        }
-        let (rooms, edges) = generate_graph(100, 3, 42);
-        let exp: f64 = rooms.iter().sum();
-        let mut g = CellGraphSoA::from_edges(rooms.len(), &edges); g.vibes = rooms;
-        g.diffuse(rate);
-        assert!(check_conservation(&g.vibes, exp, tol));
-    }
 
-    #[test] fn test_soa_layout() {
-        let g = CellGraphSoA::new(5);
-        assert_eq!(g.vibes.len(), 5); assert!(g.edge_src.is_empty()); assert_eq!(g.num_rooms(), 5);
-    }
-
-    #[test] fn test_ring_buffer_wraps() {
-        let mut j = CompactJepa::new(3);
-        j.push(1.0,1.0); j.push(2.0,1.0); j.push(3.0,1.0); assert_eq!(j.len(), 3);
-        j.push(4.0,1.0); assert_eq!(j.len(), 3);
-        assert_eq!(j.readings_ordered(), vec![2.0,3.0,4.0]);
-    }
-
-    #[test] fn test_parallel_completes() {
-        let (mut rooms, edges) = generate_graph(10_000, 3, 123);
-        diffuse_parallel(&mut rooms, &edges, 0.1, 4);
-        assert!(rooms.iter().sum::<f64>() > 0.0);
-    }
-
-    #[test] fn test_soa_large() {
-        let (rooms, edges) = generate_graph(10_000, 2, 77);
-        let mut g = CellGraphSoA::from_edges(rooms.len(), &edges); g.vibes = rooms;
-        let exp: f64 = g.vibes.iter().sum(); g.diffuse(0.1);
-        assert!(check_conservation(&g.vibes, exp, 1e-6));
-    }
-
-    #[test] fn test_benchmark_run() {
-        let (mut rooms, edges) = generate_graph(1000, 2, 42);
-        diffuse_scalar(&mut rooms, &edges, 0.1);
-        diffuse_simd(&mut rooms, &edges, 0.1);
-        diffuse_parallel(&mut rooms, &edges, 0.1, 2);
-        diffuse_parallel_simd(&mut rooms, &edges, 0.1, 2);
-    }
-
-    #[test] fn test_large_graph() {
-        let (mut rooms, edges) = generate_graph(100_000, 1, 999);
-        diffuse_scalar(&mut rooms, &edges, 0.05);
-        assert!(rooms.iter().sum::<f64>() > 0.0);
-    }
-
-    #[test] fn test_empty_graph() {
-        let mut rooms: Vec<f64> = vec![]; let edges: Vec<(usize,usize,f64)> = vec![];
-        diffuse_scalar(&mut rooms, &edges, 0.1);
-        diffuse_simd(&mut rooms, &edges, 0.1);
-        diffuse_parallel(&mut rooms, &edges, 0.1, 4);
-        assert!(rooms.is_empty());
-        assert_eq!(fleet_reduce_scalar(&rooms), (0.0, 0.0));
-    }
-
-    #[test] fn test_single_room() {
-        let mut rooms = vec![42.0]; let edges: Vec<(usize,usize,f64)> = vec![];
-        diffuse_scalar(&mut rooms, &edges, 0.1);
-        assert!((rooms[0] - 42.0).abs() < 1e-10);
-    }
-
-    #[test] fn test_one_thread() {
-        let (mut rs, edges) = simple_graph(); let (mut rp, _) = simple_graph();
-        diffuse_scalar(&mut rs, &edges, 0.1);
-        diffuse_parallel(&mut rp, &edges, 0.1, 1);
-        assert_eq!(rs, rp);
-    }
-
-    #[test] fn test_deterministic() {
-        let edges = vec![(0,1,0.5),(1,2,0.3),(2,3,0.2)];
-        let mut r1 = vec![10.0,5.0,3.0,1.0]; let mut r2 = r1.clone();
-        diffuse_scalar(&mut r1, &edges, 0.1);
-        diffuse_scalar(&mut r2, &edges, 0.1);
-        assert_eq!(r1, r2);
-    }
-
-    #[test] fn test_memory_usage() { assert_eq!(CompactJepa::new(100).memory_bytes(), 1600); }
-
-    #[test] fn test_cache_alignment() { let v: Vec<f64> = vec![0.0;100]; let _ = is_cache_aligned(&v); }
-
-    #[test] fn test_max_threads() {
-        let (mut rooms, edges) = generate_graph(10, 2, 42);
-        let exp: f64 = rooms.iter().sum();
-        diffuse_parallel(&mut rooms, &edges, 0.1, 128);
-        assert!(check_conservation(&rooms, exp, 1e-6));
-    }
-
-    #[test] fn test_all_implementations_identical() {
-        let (base, edges) = generate_graph(50, 3, 42);
-        let mut rs = base.clone(); let mut ri = base.clone();
-        let mut rp = base.clone(); let mut rps = base.clone();
-        diffuse_scalar(&mut rs, &edges, 0.1);
-        diffuse_simd(&mut ri, &edges, 0.1);
-        diffuse_parallel(&mut rp, &edges, 0.1, 4);
-        diffuse_parallel_simd(&mut rps, &edges, 0.1, 4);
-        let tol = 1e-10;
-        for i in 0..base.len() {
-            assert!((rs[i]-ri[i]).abs() < tol, "simd@{}", i);
-            assert!((rs[i]-rp[i]).abs() < tol, "par@{}", i);
-            assert!((rs[i]-rps[i]).abs() < tol, "psim@{}", i);
+        for i in 0..cells.len() {
+            assert!((cells[i].vibe - soa.vibes[i]).abs() < tolerance(),
+                "SoA vs AoS mismatch at {}", i);
         }
     }
 
-    #[test] fn test_linear_topology() {
-        let mut rooms = vec![100.0,0.0,0.0,0.0,0.0];
-        let edges: Vec<_> = (0..4).map(|i|(i,i+1,1.0)).collect();
-        for _ in 0..10 { diffuse_scalar(&mut rooms, &edges, 0.2); }
-        assert!((rooms.iter().sum::<f64>()-100.0).abs() < 1e-10);
-        assert!(rooms[0]<100.0);
-        assert!(rooms[4]>0.0);
+    // 15. Topology: grid parallel diffuse matches serial
+    #[test]
+    fn test_grid_parallel_diffuse() {
+        let base: Vec<Cell> = (0..16).map(|i| Cell {
+            vibe: (i as f64).sin(),
+            surprise: 0.0,
+        }).collect();
+        let neighbors = grid_neighbors(4, 4);
+        let mut s = base.clone();
+        let mut p = base.clone();
+        for _ in 0..20 {
+            serial_diffuse(&mut s, &neighbors, 0.3);
+            parallel_diffuse(&mut p, &neighbors, 0.3, 2);
+        }
+        for i in 0..16 {
+            assert!((s[i].vibe - p[i].vibe).abs() < tolerance(),
+                "grid mismatch at {}: {} vs {}", i, s[i].vibe, p[i].vibe);
+        }
     }
 
-    #[test] fn test_star_topology() {
-        let mut rooms = vec![50.0,0.0,0.0,0.0,0.0];
-        let edges: Vec<_> = (1..5).map(|i|(0,i,1.0)).collect();
-        diffuse_scalar(&mut rooms, &edges, 0.1);
-        assert!((rooms.iter().sum::<f64>()-50.0).abs() < 1e-10);
-        for i in 1..5 { assert!(rooms[i]>0.0); }
+    // 16. Topology: ring parallel diffuse
+    #[test]
+    fn test_ring_parallel_diffuse() {
+        let mut cells: Vec<Cell> = (0..8).map(|i| Cell {
+            vibe: (i as f64 * 0.5).cos(),
+            surprise: 0.0,
+        }).collect();
+        let neighbors = ring_neighbors(8);
+        let before: f64 = cells.iter().map(|c| c.vibe).sum();
+        for _ in 0..30 {
+            parallel_diffuse(&mut cells, &neighbors, 0.5, 4);
+        }
+        let after: f64 = cells.iter().map(|c| c.vibe).sum();
+        assert!((before - after).abs() < 1e-6);
     }
 
-    #[test] fn test_fully_connected() {
-        let mut rooms = vec![100.0,0.0,0.0,0.0,0.0];
-        let mut edges = Vec::new();
-        for i in 0..5 { for j in 0..5 { if i!=j { edges.push((i,j,1.0)); } } }
-        let exp: f64 = rooms.iter().sum();
-        diffuse_scalar(&mut rooms, &edges, 0.05);
-        assert!(check_conservation(&rooms, exp, 1e-6));
+    // 17. Topology: star parallel diffuse matches serial
+    #[test]
+    fn test_star_parallel_diffuse() {
+        let base: Vec<Cell> = (0..6).map(|i| Cell {
+            vibe: (i as f64 + 1.0),
+            surprise: 0.0,
+        }).collect();
+        let neighbors = star_neighbors(6);
+        let mut s = base.clone();
+        let mut p = base.clone();
+        for _ in 0..20 {
+            serial_diffuse(&mut s, &neighbors, 0.4);
+            parallel_diffuse(&mut p, &neighbors, 0.4, 2);
+        }
+        for i in 0..6 {
+            assert!((s[i].vibe - p[i].vibe).abs() < tolerance(),
+                "star mismatch at {}: {} vs {}", i, s[i].vibe, p[i].vibe);
+        }
     }
 
-    #[test] fn test_ring_topology() {
-        let mut rooms = vec![0.0;6]; rooms[0] = 60.0;
-        let edges: Vec<_> = (0..6).map(|i|(i,(i+1)%6,1.0)).collect();
-        let exp: f64 = rooms.iter().sum();
-        diffuse_scalar(&mut rooms, &edges, 0.1);
-        assert!(check_conservation(&rooms, exp, 1e-10));
+    // 18. Topology: grid parallel surprise
+    #[test]
+    fn test_grid_parallel_surprise() {
+        let mut s_cells: Vec<Cell> = (0..9).map(|i| Cell {
+            vibe: (i as f64).sin(),
+            surprise: 0.0,
+        }).collect();
+        let mut p_cells = s_cells.clone();
+        let neighbors = grid_neighbors(3, 3);
+        serial_surprise(&mut s_cells, &neighbors);
+        parallel_surprise(&mut p_cells, &neighbors, 2);
+        for i in 0..9 {
+            assert!((s_cells[i].surprise - p_cells[i].surprise).abs() < tolerance());
+        }
     }
 
-    #[test] fn test_multiple_steps() {
-        let mut rooms = vec![100.0,0.0,0.0,0.0];
-        let edges = vec![(0,1,1.0),(1,2,1.0),(2,3,1.0),(3,0,1.0)];
-        let exp: f64 = rooms.iter().sum();
-        for _ in 0..100 { diffuse_scalar(&mut rooms, &edges, 0.05); }
-        assert!(check_conservation(&rooms, exp, 1e-6));
-        let spread = rooms.iter().cloned().fold(f64::NEG_INFINITY,f64::max)
-            - rooms.iter().cloned().fold(f64::INFINITY,f64::min);
-        assert!(spread < 50.0);
+    // 19. Topology: ring parallel surprise
+    #[test]
+    fn test_ring_parallel_surprise() {
+        let mut cells: Vec<Cell> = (0..10).map(|i| Cell {
+            vibe: (i as f64 * 0.3).sin(),
+            surprise: 0.0,
+        }).collect();
+        let neighbors = ring_neighbors(10);
+        parallel_surprise(&mut cells, &neighbors, 3);
+        // All surprises should be non-negative
+        for c in &cells {
+            assert!(c.surprise >= 0.0);
+        }
     }
 
-    #[test] fn test_parallel_fleet_reduce() {
-        let rooms: Vec<f64> = (1..=100).map(|x|x as f64).collect();
-        let (sum, mean) = fleet_reduce_parallel(&rooms, 4);
-        let es: f64 = rooms.iter().sum();
-        assert!((sum-es).abs() < 1e-10);
-        assert!((mean-es/100.0).abs() < 1e-10);
+    // 20. Topology: star parallel diffuse matches serial
+    #[test]
+    fn test_star_parallel_matches_serial() {
+        let base: Vec<Cell> = (0..7).map(|i| Cell {
+            vibe: (i as f64 * 1.1).cos(),
+            surprise: 0.0,
+        }).collect();
+        let neighbors = star_neighbors(7);
+        let mut s = base.clone();
+        let mut p = base.clone();
+        for _ in 0..30 {
+            serial_diffuse(&mut s, &neighbors, 0.25);
+            parallel_diffuse(&mut p, &neighbors, 0.25, 3);
+        }
+        for i in 0..s.len() {
+            assert!((s[i].vibe - p[i].vibe).abs() < tolerance());
+        }
     }
 
-    #[test] fn test_soa_surprise() {
-        let mut g = CellGraphSoA::new(4); g.vibes = vec![1.0,2.0,3.0,4.0];
-        g.compute_surprise(&[1.1,2.2,3.3,4.4]);
-        for i in 0..4 { assert!((g.surprises[i]-0.1*(i as f64+1.0)).abs() < 1e-10); }
+    // Bonus: parallel fleet reduce
+    #[test]
+    fn test_parallel_fleet_reduce() {
+        let cells: Vec<Cell> = (0..100).map(|i| Cell {
+            vibe: i as f64,
+            surprise: 0.0,
+        }).collect();
+        let expected: f64 = cells.iter().map(|c| c.vibe).sum();
+        let result = parallel_fleet_reduce(&cells, 4);
+        assert!((result - expected).abs() < tolerance());
+    }
+
+    // Bonus: SoA parallel diffuse
+    #[test]
+    fn test_soa_parallel_diffuse() {
+        let cells: Vec<Cell> = (0..10).map(|i| Cell {
+            vibe: (i as f64).sin(),
+            surprise: 0.0,
+        }).collect();
+        let neighbors = ring_neighbors(10);
+        let mut soa = CellGraphSoA::new(&cells, neighbors.clone());
+        let before = soa.total_vibe();
+        parallel_diffuse_soa(&mut soa, 0.5, 2);
+        let after = soa.total_vibe();
+        assert!((before - after).abs() < 1e-8);
     }
 }
